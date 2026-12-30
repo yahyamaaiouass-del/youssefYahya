@@ -1,0 +1,894 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<title>Yahya DABLYOU Flower Bouquet</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: radial-gradient(circle at 50% 42%, #19050c 0%, #090205 55%, #000000 100%);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    touch-action: none;
+  }
+  canvas { display: block; width: 100%; height: 100%; }
+  .ui {
+    position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%);
+    display: flex; gap: 10px; z-index: 10; pointer-events: auto;
+  }
+  .btn {
+    background: rgba(255, 210, 175, 0.12);
+    border: 1px solid rgba(255, 224, 188, 0.35);
+    color: #ffe8cf;
+    padding: 8px 16px;
+    border-radius: 999px;
+    font-size: 13px;
+    letter-spacing: 0.4px;
+    backdrop-filter: blur(8px);
+    cursor: pointer;
+    transition: background 0.2s, transform 0.15s;
+  }
+  .btn:active { transform: scale(0.95); background: rgba(255, 210, 175, 0.24); }
+  .hint {
+    position: fixed; top: 14px; left: 50%; transform: translateX(-50%);
+    color: rgba(255, 230, 210, 0.65);
+    font-size: 12px; letter-spacing: 0.5px; pointer-events: none;
+    text-align: center; white-space: nowrap;
+  }
+</style>
+</head>
+<body>
+<div class="hint">Drag to rotate • Pinch / Scroll to zoom</div>
+<canvas id="glcanvas"></canvas>
+<div class="ui">
+  <button class="btn" id="replayBtn">↻ Replay</button>
+</div>
+
+<script>
+(() => {
+  const canvas = document.getElementById("glcanvas");
+  const gl = canvas.getContext("webgl", { antialias: true, alpha: false, preserveDrawingBuffer: false });
+  if (!gl) {
+    document.body.innerHTML = "<div style='color:#fff;padding:24px;text-align:center'>WebGL not supported on this browser.</div>";
+    return;
+  }
+
+  // =========================================================================
+  // Configuration & Palette (matching the Python script)
+  // =========================================================================
+  const REVEAL_DURATION_SEC = 9.5;
+  const GOLDEN_ANGLE = Math.PI * (3.0 - Math.sqrt(5.0));
+
+  // Deterministic PRNG (Mulberry32)
+  function mulberry32(a) {
+    return function() {
+      let t = a += 0x6D2B79F5;
+      t = Math.imul(t ^ t >>> 15, t | 1);
+      t ^= t + Math.imul(t ^ t >>> 7, t | 61);
+      return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    };
+  }
+  const rand = mulberry32(2026);
+  const randRange = (a, b) => a + (b - a) * rand();
+  const randNormal = (mean = 0, std = 1) => {
+    const u = Math.max(1e-7, rand());
+    const v = rand();
+    return mean + std * Math.sqrt(-2.0 * Math.log(u)) * Math.cos(2.0 * Math.PI * v);
+  };
+
+  // Burgundy / wine roses & buds
+  const COL_BURG_VELVET = [0.11, 0.014, 0.035];
+  const COL_BURG_DARK   = [0.46, 0.08, 0.17];
+  const COL_BURG_MID    = [0.78, 0.24, 0.36];
+  const COL_BURG_BRIGHT = [0.96, 0.52, 0.62];
+  const COL_BURG_RIM    = [1.00, 0.90, 0.93];
+
+  // Champagne / ivory roses
+  const COL_CHAMP_VELVET = [0.11, 0.08, 0.05];
+  const COL_CHAMP_DARK   = [0.52, 0.41, 0.30];
+  const COL_CHAMP_MID    = [0.84, 0.75, 0.64];
+  const COL_CHAMP_BRIGHT = [0.98, 0.93, 0.85];
+  const COL_CHAMP_RIM    = [1.00, 0.99, 0.96];
+
+  // Pleated bouquet wrap
+  const COL_WRAP_VELVET = [0.075, 0.010, 0.024];
+  const COL_WRAP_DARK   = [0.36, 0.045, 0.11];
+  const COL_WRAP_MID    = [0.74, 0.18, 0.30];
+  const COL_WRAP_RIM    = [1.00, 0.78, 0.84];
+
+  // Ribbon, leaves, baby's breath, heart trail & snowflakes
+  const COL_GOLD_DEEP   = [0.62, 0.44, 0.24];
+  const COL_GOLD_WARM   = [0.98, 0.77, 0.50];
+  const COL_GOLD_BRIGHT = [1.00, 0.91, 0.74];
+  const COL_PEARL_WHITE = [1.00, 0.97, 0.92];
+  const COL_LEAF_VELVET = [0.07, 0.05, 0.02];
+  const COL_SNOW_WHITE  = [1.00, 0.96, 0.90];
+  const COL_TRAIL_PEACH = [1.00, 0.74, 0.52];
+
+  // =========================================================================
+  // Math & Matrix Helpers
+  // =========================================================================
+  const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
+  function smoothstep(e0, e1, x) {
+    const t = clamp((x - e0) / (e1 - e0 + 1e-8), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+  }
+  const mix = (a, b, t) => a * (1.0 - t) + b * t;
+  const mix3 = (a, b, t) => [mix(a[0], b[0], t), mix(a[1], b[1], t), mix(a[2], b[2], t)];
+  const mul3 = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
+  const add3 = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+  const sub3 = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+  const dot3 = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const cross3 = (a, b) => [
+    a[1] * b[2] - a[2] * b[1],
+    a[2] * b[0] - a[0] * b[2],
+    a[0] * b[1] - a[1] * b[0]
+  ];
+  function norm3(v) {
+    const l = Math.hypot(v[0], v[1], v[2]) + 1e-8;
+    return [v[0] / l, v[1] / l, v[2] / l];
+  }
+  function rotationBasis(dir) {
+    const y = norm3(dir);
+    const ref = Math.abs(y[2]) > 0.94 ? [1, 0, 0] : [0, 0, 1];
+    const x = norm3(cross3(ref, y));
+    const z = cross3(x, y);
+    return [x, y, z];
+  }
+  function applyBasis(local, basis) {
+    return [
+      local[0] * basis[0][0] + local[1] * basis[1][0] + local[2] * basis[2][0],
+      local[0] * basis[0][1] + local[1] * basis[1][1] + local[2] * basis[2][1],
+      local[0] * basis[0][2] + local[1] * basis[1][2] + local[2] * basis[2][2]
+    ];
+  }
+  function catmullRomChain(ctrl, samplesPerSeg = 36) {
+    const n = ctrl.length;
+    const pStart = add3(ctrl[0], sub3(ctrl[0], ctrl[1]));
+    const pEnd = add3(ctrl[n - 1], sub3(ctrl[n - 1], ctrl[n - 2]));
+    const ext = [pStart, ...ctrl, pEnd];
+    const out = [];
+    for (let i = 0; i < n - 1; i++) {
+      const [p0, p1, p2, p3] = [ext[i], ext[i + 1], ext[i + 2], ext[i + 3]];
+      const count = (i === n - 2) ? samplesPerSeg : samplesPerSeg;
+      for (let j = 0; j < count; j++) {
+        if (i < n - 2 && j === count) continue;
+        const t = (i === n - 2) ? j / (count - 1) : j / count;
+        const t2 = t * t, t3 = t2 * t;
+        out.push([
+          0.5 * ((2 * p1[0]) + (-p0[0] + p2[0]) * t + (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * t2 + (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * t3),
+          0.5 * ((2 * p1[1]) + (-p0[1] + p2[1]) * t + (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2 + (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3),
+          0.5 * ((2 * p1[2]) + (-p0[2] + p2[2]) * t + (2 * p0[2] - 5 * p1[2] + 4 * p2[2] - p3[2]) * t2 + (-p0[2] + 3 * p1[2] - 3 * p2[2] + p3[2]) * t3)
+        ]);
+      }
+    }
+    return out;
+  }
+
+  // Column-major 4x4 matrix helpers for WebGL
+  function mat4Perspective(fovyDeg, aspect, znear, zfar) {
+    const f = 1.0 / Math.tan((fovyDeg * Math.PI / 180) * 0.5);
+    const nf = 1.0 / (znear - zfar);
+    return new Float32Array([
+      f / Math.max(aspect, 1e-5), 0, 0, 0,
+      0, f, 0, 0,
+      0, 0, (zfar + znear) * nf, -1,
+      0, 0, (2 * zfar * znear) * nf, 0
+    ]);
+  }
+  function mat4LookAt(eye, target, up = [0, 1, 0]) {
+    const f = norm3(sub3(target, eye));
+    const s = norm3(cross3(f, up));
+    const u = cross3(s, f);
+    return new Float32Array([
+      s[0], u[0], -f[0], 0,
+      s[1], u[1], -f[1], 0,
+      s[2], u[2], -f[2], 0,
+      -dot3(s, eye), -dot3(u, eye), dot3(f, eye), 1
+    ]);
+  }
+  function mat4Mul(a, b) {
+    const out = new Float32Array(16);
+    for (let c = 0; c < 4; c++) {
+      for (let r = 0; r < 4; r++) {
+        out[c * 4 + r] =
+          a[0 * 4 + r] * b[c * 4 + 0] +
+          a[1 * 4 + r] * b[c * 4 + 1] +
+          a[2 * 4 + r] * b[c * 4 + 2] +
+          a[3 * 4 + r] * b[c * 4 + 3];
+      }
+    }
+    return out;
+  }
+  function mat4RotY(a) {
+    const c = Math.cos(a), s = Math.sin(a);
+    return new Float32Array([c, 0, -s, 0, 0, 1, 0, 0, s, 0, c, 0, 0, 0, 0, 1]);
+  }
+  function mat4RotX(a) {
+    const c = Math.cos(a), s = Math.sin(a);
+    return new Float32Array([1, 0, 0, 0, 0, c, s, 0, 0, -s, c, 0, 0, 0, 0, 1]);
+  }
+
+  // =========================================================================
+  // Scene Builder (Particles + Velvet Occlusion Mesh)
+  // =========================================================================
+  class SceneBuilder {
+    constructor() {
+      this.p = []; // flat floats: x,y,z, r,g,b, size, order, phase, type, trail
+      this.m = []; // flat floats: x,y,z, r,g,b, order
+    }
+    addPoint(pos, col, size, order, ptype = 0, phase = null, trail = -1.0) {
+      this.p.push(
+        pos[0], pos[1], pos[2],
+        col[0], col[1], col[2],
+        size, order,
+        phase === null ? rand() * Math.PI * 2.0 : phase,
+        ptype, trail
+      );
+    }
+    addVelvetGrid(grid, colFn, ordFn) {
+      const h = grid.length, w = grid[0].length;
+      for (let i = 0; i < h - 1; i++) {
+        for (let j = 0; j < w - 1; j++) {
+          const p00 = grid[i][j], p10 = grid[i + 1][j], p11 = grid[i + 1][j + 1], p01 = grid[i][j + 1];
+          const c00 = colFn(i, j), c10 = colFn(i + 1, j), c11 = colFn(i + 1, j + 1), c01 = colFn(i, j + 1);
+          const o00 = ordFn(i, j), o10 = ordFn(i + 1, j), o11 = ordFn(i + 1, j + 1), o01 = ordFn(i, j + 1);
+          const push = (p, c, o) => this.m.push(p[0], p[1], p[2], c[0], c[1], c[2], o);
+          push(p00, c00, o00); push(p10, c10, o10); push(p11, c11, o11);
+          push(p00, c00, o00); push(p11, c11, o11); push(p01, c01, o01);
+        }
+      }
+    }
+  }
+
+  // =========================================================================
+  // 1. Sculpted Pleated Wrapping Paper
+  // =========================================================================
+  function addBouquetWrap(sc) {
+    const yWaist = -2.12;
+    const ntSk = 56, nsSk = 28;
+    const skirtVel = [];
+    for (let i = 0; i < ntSk + 1; i++) {
+      const ang = (i % ntSk) / ntSk * Math.PI * 2;
+      const row = [];
+      for (let j = 0; j < nsSk; j++) {
+        const s = j / (nsSk - 1);
+        const hemDrop = -4.88 + 0.34 * (Math.sin(ang) ** 2) + 0.04 * Math.cos(ang * 12);
+        const y = mix(hemDrop, yWaist, s);
+        const rBase = mix(1.06, 0.34, Math.pow(s, 0.72));
+        const pleat = 0.055 * Math.sin(ang * 16) * (1 - 0.65 * s);
+        const r = rBase + pleat;
+        const x = r * Math.sin(ang), z = r * Math.cos(ang) * 0.78;
+        row.push([x * 0.96, y, z * 0.96]);
+        if (i < ntSk) {
+          const ord = 0.02 + 0.24 * s;
+          const pleatLit = 0.5 + 0.5 * Math.sin(ang * 16);
+          const edgeBot = smoothstep(0.08, 0.0, s);
+          let col = mix3(COL_WRAP_DARK, COL_WRAP_MID, clamp(0.28 + 0.55 * pleatLit + 0.18 * (1 - s), 0, 1));
+          col = mix3(col, COL_WRAP_RIM, edgeBot * 0.82);
+          sc.addPoint([x, y, z], col, 2.6 + 1.8 * edgeBot + 0.8 * pleatLit, ord, 0);
+        }
+      }
+      skirtVel.push(row);
+    }
+    sc.addVelvetGrid(
+      skirtVel,
+      (i, j) => mix3(mul3(COL_WRAP_VELVET, 0.85), mul3(COL_WRAP_VELVET, 1.45), j / (nsSk - 1)),
+      (i, j) => 0.02 + 0.24 * (j / (nsSk - 1))
+    );
+
+    for (let i = 0; i < 160; i++) {
+      const ang = (i / 160) * Math.PI * 2;
+      const y = -4.88 + 0.34 * (Math.sin(ang) ** 2) + 0.04 * Math.cos(ang * 12);
+      const r = 1.06 + 0.055 * Math.sin(ang * 16);
+      sc.addPoint([r * Math.sin(ang), y, r * Math.cos(ang) * 0.78], COL_WRAP_RIM, 3.8, 0.03, 0);
+    }
+
+    // Rear Fan Collar
+    const ntB = 50, nsB = 26;
+    const backVel = [];
+    for (let i = 0; i < ntB; i++) {
+      const u = -1 + 2 * (i / (ntB - 1));
+      const fanAng = u * 1.48;
+      const row = [];
+      for (let j = 0; j < nsB; j++) {
+        const s = j / (nsB - 1);
+        const r = mix(0.36, 2.68, Math.pow(s, 0.86)) + 0.06 * Math.sin(u * 26) * s;
+        const y = mix(yWaist, 0.92 - 0.18 * u * u, s);
+        const x = r * Math.sin(fanAng);
+        const z = -Math.abs(r * Math.cos(fanAng) * 0.42) - 0.12 - 0.32 * s;
+        row.push([x * 0.99, y, z - 0.06]);
+        const ord = 0.14 + 0.16 * s;
+        const stripe = 0.5 + 0.5 * Math.sin(u * 36);
+        const rim = smoothstep(0.88, 1.0, s);
+        let col = mix3(mul3(COL_WRAP_DARK, 0.9), COL_WRAP_MID, 0.35 + 0.5 * stripe);
+        col = mix3(col, COL_WRAP_RIM, rim * 0.85);
+        sc.addPoint([x, y, z], col, 2.5 + 2.0 * rim, ord, 0);
+      }
+      backVel.push(row);
+    }
+    sc.addVelvetGrid(backVel, () => mul3(COL_WRAP_VELVET, 0.95), (i, j) => 0.14 + 0.16 * (j / (nsB - 1)));
+
+    // Two Overlapping Front Diagonal V-Flaps
+    for (const [side, zBias] of [[-1.0, 0.08], [1.0, 0.0]]) {
+      const nuF = 48, nsF = 30;
+      const flapVel = [];
+      for (let i = 0; i < nuF; i++) {
+        const u = i / (nuF - 1);
+        const topX = side * mix(2.74, -0.35, u);
+        const topY = mix(side < 0 ? 0.68 : 0.78, -0.82, Math.pow(u, 1.15));
+        const botX = side * mix(0.36, -0.18, u);
+        const botY = yWaist + 0.02;
+        const row = [];
+        for (let j = 0; j < nsF; j++) {
+          const s = j / (nsF - 1);
+          const x = mix(botX, topX, s);
+          const y = mix(botY, topY, s) + 0.05 * Math.sin(u * 22) * s;
+          const bowCurve = 0.52 + 0.55 * (1 - ((u - 0.55) ** 2) * 1.8);
+          const z = bowCurve * mix(0.62, 0.96, s) + zBias - 0.55 * (Math.pow(1 - u, 1.8)) * s + 0.03 * Math.sin(u * 30) * s;
+          row.push([x * 0.985, y, z - 0.045]);
+
+          const ord = 0.18 + 0.14 * s;
+          const pleat = 0.5 + 0.5 * Math.sin(u * 42);
+          const rimAll = clamp(smoothstep(0.90, 1.0, s) + smoothstep(0.92, 1.0, u) * 0.9 + smoothstep(0.06, 0.0, u) * 0.85, 0, 1);
+          let col = mix3(COL_WRAP_DARK, COL_WRAP_MID, clamp(0.25 + 0.58 * pleat + 0.15 * s, 0, 1));
+          col = mix3(col, COL_WRAP_RIM, rimAll * 0.92);
+          sc.addPoint([x, y, z], col, 2.6 + 2.2 * rimAll + 0.7 * pleat, ord, 0);
+          if (j === nsF - 1) sc.addPoint([x, y, z], COL_BURG_RIM, 4.1, 0.31, 0);
+          if (i === 0 || i === nuF - 1) sc.addPoint([x, y, z], COL_WRAP_RIM, 3.7, 0.28, 0);
+        }
+        flapVel.push(row);
+      }
+      sc.addVelvetGrid(flapVel, () => mul3(COL_WRAP_VELVET, side < 0 ? 1.15 : 1.0), (i, j) => 0.18 + 0.14 * (j / (nsF - 1)));
+    }
+  }
+
+  // =========================================================================
+  // 2. Couture Champagne-Gold Ribbon Bow & Swallowtail Ribbons
+  // =========================================================================
+  function addRibbonBow(sc) {
+    const yC = -2.12, zF = 0.58, ordBase = 0.29;
+    for (let i = 0; i < 80; i++) {
+      const t = mix(-Math.PI * 0.65, Math.PI * 0.65, i / 79);
+      for (let j = 0; j < 7; j++) {
+        const y = yC + mix(-0.14, 0.14, j / 6);
+        sc.addPoint([0.44 * Math.sin(t), y, 0.42 * Math.cos(t) + 0.16], COL_GOLD_BRIGHT, 3.2, ordBase, 0);
+      }
+    }
+    for (let i = 0; i < 16; i++) {
+      const u = mix(-1, 1, i / 15);
+      for (let j = 0; j < 12; j++) {
+        const v = mix(-1, 1, j / 11);
+        sc.addPoint([0.21 * u, yC + 0.16 * v * (1 - 0.16 * u * u), zF + 0.18 * Math.cos(u * 1.15) * Math.cos(v * 0.75) + 0.05], COL_PEARL_WHITE, 4.2, ordBase + 0.02, 0);
+      }
+    }
+    sc.addPoint([0, yC, zF + 0.28], COL_GOLD_WARM, 28, ordBase + 0.03, 1);
+    sc.addPoint([0, yC, zF + 0.30], COL_PEARL_WHITE, 20, ordBase + 0.04, 2);
+
+    const loopConfigs = [
+      [1.42, 0.56, 0.26, 0.36, 0.10, 0.02],
+      [1.18, 0.28, 0.20, 0.26, -0.22, 0.04]
+    ];
+    for (const side of [-1, 1]) {
+      for (const [xr, ya, wd, zb, yt, oo] of loopConfigs) {
+        for (let i = 0; i < 64; i++) {
+          const u = (i / 63) * Math.PI;
+          const su = Math.sin(u);
+          for (let j = 0; j < 10; j++) {
+            const v = mix(-1, 1, j / 9);
+            const lx = side * (0.14 + xr * Math.pow(su, 0.78));
+            const ly = yC + ya * Math.sin(u * 2) * 0.58 + yt * su + v * wd * (0.45 + 0.75 * su);
+            const lz = zF + zb * su + 0.12 * Math.cos(v * 1.4) * su + 0.05;
+            const edge = smoothstep(0.68, 1.0, Math.abs(v));
+            sc.addPoint([lx, ly, lz], mix3(COL_GOLD_WARM, COL_PEARL_WHITE, edge * 0.85), 2.6 + 2.1 * edge, ordBase + oo, 0);
+            if (j === 0 || j === 9) sc.addPoint([lx, ly, lz], COL_PEARL_WHITE, 3.9, ordBase + oo, 0);
+          }
+        }
+      }
+    }
+
+    function buildTail(ctrl, wStart, wEnd, ordStart) {
+      const center = catmullRomChain(ctrl, 26);
+      const n = center.length;
+      for (let i = 0; i < n; i++) {
+        const tang = norm3(sub3(center[Math.min(n - 1, i + 1)], center[Math.max(0, i - 1)]));
+        const sideVec = norm3(cross3(tang, [0, 0, 1]));
+        const u = i / (n - 1);
+        const w = mix(wStart, wEnd, Math.pow(u, 0.7));
+        for (let j = 0; j < 11; j++) {
+          const v = mix(-1, 1, j / 10);
+          const notch = -(1 - Math.abs(v)) * 0.28 * smoothstep(0.84, 1.0, u);
+          const pt = add3(add3(center[i], mul3(sideVec, v * w)), mul3(tang, notch));
+          const rim = clamp(smoothstep(0.68, 1.0, Math.abs(v)) + smoothstep(0.92, 1.0, u) * 0.8, 0, 1);
+          sc.addPoint(pt, mix3(COL_GOLD_WARM, COL_PEARL_WHITE, rim * 0.85), 2.7 + 2.0 * rim, ordStart + 0.09 * u, 0);
+          if (j === 0 || j === 10) sc.addPoint(pt, COL_PEARL_WHITE, 3.8, ordStart + 0.03, 0);
+        }
+      }
+    }
+    buildTail([[-0.10, yC - 0.08, zF + 0.14], [-0.68, yC - 0.62, zF + 0.34], [-1.32, yC - 1.48, zF + 0.36], [-1.42, yC - 2.15, zF + 0.22], [-1.08, yC - 2.42, zF + 0.10]], 0.13, 0.22, ordBase + 0.03);
+    buildTail([[0.10, yC - 0.08, zF + 0.12], [0.65, yC - 0.58, zF + 0.30], [0.98, yC - 1.18, zF + 0.22], [0.72, yC - 1.72, zF + 0.06], [0.42, yC - 1.98, zF - 0.08]], 0.13, 0.21, ordBase + 0.04);
+  }
+
+  // =========================================================================
+  // 3. Sculptural Jewel-Beaded Roses & Buds
+  // =========================================================================
+  function addRose(sc, center, dir, scale = 1.0, isChampagne = false, petals = 24, isBud = false, orderBase = 0.38) {
+    const basis = rotationBasis(dir);
+    const cVel  = isChampagne ? COL_CHAMP_VELVET : COL_BURG_VELVET;
+    const cDark = isChampagne ? COL_CHAMP_DARK   : COL_BURG_DARK;
+    const cMid  = isChampagne ? COL_CHAMP_MID    : COL_BURG_MID;
+    const cHi   = isChampagne ? COL_CHAMP_BRIGHT : COL_BURG_BRIGHT;
+    const cRim  = isChampagne ? COL_CHAMP_RIM    : COL_BURG_RIM;
+
+    if (!isBud) {
+      sc.addPoint(add3(center, mul3(basis[1], 0.14 * scale)), cHi, 19 * scale, orderBase, 1);
+    }
+
+    for (let k = 0; k < petals; k++) {
+      const q = k / Math.max(1, petals - 1);
+      const reach = isBud ? scale * (0.42 + 0.58 * q) : scale * (0.28 + 0.78 * Math.pow(q, 0.92));
+      const leanDeg = isBud ? 6 + 30 * Math.pow(q, 1.1) : 8 + 68 * Math.pow(q, 1.08);
+      const curlAmt = isBud ? 0.22 * Math.pow(q, 1.3) : 0.58 * Math.pow(q, 1.15);
+      const span = isBud ? 1.45 - 0.15 * q : 1.18 + 0.34 * q;
+      const ns = isBud ? 8 : (q < 0.45 ? 10 : 12);
+      const nu = isBud ? 10 : (q < 0.4 ? 12 : (q < 0.75 ? 14 : 18));
+      const lean = leanDeg * Math.PI / 180;
+      const ordP = orderBase + 0.14 * q;
+
+      const velGrid = [];
+      for (let i = 0; i < ns; i++) {
+        const s = mix(0.08, 1.0, i / (ns - 1));
+        const curl = curlAmt * smoothstep(0.56, 1.0, s);
+        const row = [];
+        for (let j = 0; j < nu; j++) {
+          const u = mix(-1.0, 1.0, j / (nu - 1));
+          const tipPoint = 0.13 * Math.exp(-((u / 0.38) ** 2)) * smoothstep(0.62, 1.0, s);
+          const edgeShape = 1.0 - 0.28 * Math.pow(Math.abs(u), 2.35) + tipPoint;
+          const ruffle = 0.032 * Math.sin(u * 4.2 + k * 1.9) * smoothstep(0.65, 1.0, s);
+
+          const cupR = reach * (0.14 + 0.86 * s) * (edgeShape * Math.sin(lean) + 0.22 * curl + ruffle);
+          const cupH = reach * (0.04 + (s * edgeShape) * Math.cos(lean) - 0.24 * curl * (0.7 + 0.3 * (1 - Math.abs(u))));
+          const ang = GOLDEN_ANGLE * k + u * span * 0.58;
+
+          const world = add3(center, applyBasis([cupR * Math.cos(ang), cupH, cupR * Math.sin(ang)], basis));
+          const velWorld = add3(center, applyBasis([cupR * 0.96 * Math.cos(ang), cupH - 0.035 * scale, cupR * 0.96 * Math.sin(ang)], basis));
+          row.push(velWorld);
+
+          const rimTop = smoothstep(0.82, 1.0, s);
+          const rimSide = smoothstep(0.86, 1.0, Math.abs(u)) * smoothstep(0.28, 0.72, s);
+          const rim = clamp(rimTop + 0.85 * rimSide, 0, 1);
+          const shade = clamp(0.14 + 0.56 * s + 0.24 * q - 0.08 * u * u, 0, 1);
+          let col = mix3(cDark, cMid, shade);
+          col = mix3(col, cHi, smoothstep(0.55, 0.95, s) * 0.55);
+          col = mix3(col, cRim, rim * 0.95);
+
+          sc.addPoint(world, col, (2.35 + 1.9 * rim) * (0.85 + 0.28 * scale), ordP + 0.02 * s, 0);
+          if (i === ns - 1 || (i >= 2 && (j === 0 || j === nu - 1))) {
+            sc.addPoint(world, cRim, (3.4 + 1.0 * q) * (0.85 + 0.2 * scale), ordP + 0.025, 0);
+          }
+          if (!isBud && k >= petals - 7 && k % 2 === 0 && i === ns - 1 && j === Math.floor(nu / 2)) {
+            sc.addPoint(world, cRim, 14.0 * scale, ordP + 0.04, 2);
+          }
+        }
+        velGrid.push(row);
+      }
+      sc.addVelvetGrid(velGrid, (i) => mix3(mul3(cVel, 0.65), mul3(cVel, 1.55), i / (ns - 1)), () => ordP);
+    }
+  }
+
+  // =========================================================================
+  // 4. Filigree Golden Leaves & Baby's Breath Sprigs
+  // =========================================================================
+  function addGoldenLeaf(sc, base, dir, length = 1.05, width = 0.38, order = 0.55) {
+    const basis = rotationBasis(dir);
+    const ns = 13, nu = 8;
+    const grid = [];
+    for (let i = 0; i < ns; i++) {
+      const s = i / (ns - 1);
+      const profile = Math.pow(Math.sin(s * Math.PI), 0.78) * (1 - 0.18 * s);
+      const row = [];
+      for (let j = 0; j < nu; j++) {
+        const u = mix(-1, 1, j / (nu - 1));
+        const arch = -0.16 * length * Math.pow(s, 1.8) + 0.06 * width * (1 - Math.abs(u));
+        const world = add3(base, applyBasis([u * width * profile, s * length, arch], basis));
+        row.push(sub3(world, mul3(basis[2], 0.03)));
+        const edge = smoothstep(0.68, 1.0, Math.abs(u));
+        const midrib = smoothstep(0.28, 0.0, Math.abs(u));
+        const col = mix3(COL_GOLD_DEEP, COL_GOLD_BRIGHT, clamp(edge * 0.85 + midrib * 0.7, 0, 1));
+        sc.addPoint(world, col, 2.3 + 1.5 * edge, order + 0.02, 0);
+        if (j === 0 || j === nu - 1 || j === Math.floor(nu / 2)) {
+          sc.addPoint(world, COL_GOLD_BRIGHT, 3.1, order + 0.03, 0);
+        }
+      }
+      grid.push(row);
+    }
+    sc.addVelvetGrid(grid, () => COL_LEAF_VELVET, () => order);
+  }
+
+  function addBabysBreath(sc, base, dir, height = 1.25, spread = 0.55, order = 0.60) {
+    const basis = rotationBasis(dir);
+    const cluster = (tip, ordT) => {
+      const nBuds = 4 + Math.floor(rand() * 3);
+      for (let b = 0; b < nBuds; b++) {
+        const bp = add3(tip, [randNormal(0, 0.068), randNormal(0, 0.068), randNormal(0, 0.068)]);
+        for (let k = 0; k < 5; k++) {
+          const a = (k / 5) * Math.PI * 2;
+          const pet = add3(bp, applyBasis([0.032 * Math.cos(a), 0.032 * Math.sin(a), 0], basis));
+          sc.addPoint(pet, COL_PEARL_WHITE, 2.7, ordT, 0);
+        }
+        sc.addPoint(bp, COL_GOLD_BRIGHT, 3.8, ordT, 0);
+      }
+      if (rand() < 0.35) sc.addPoint(tip, COL_PEARL_WHITE, 10.5, ordT + 0.02, 2);
+    };
+    const nBr = 6;
+    for (let i = 0; i < nBr; i++) {
+      const t0 = 0.25 + 0.65 * (i / (nBr - 1));
+      const phi = i * 2.15 + randRange(-0.35, 0.35);
+      const sw = add3(base, applyBasis([0, height * t0 * 0.65, 0], basis));
+      const ew = add3(base, applyBasis([spread * (0.45 + 0.55 * (i % 2)) * Math.cos(phi), height * (0.55 + 0.5 * (i / (nBr - 1))), spread * 0.45 * Math.sin(phi)], basis));
+      for (let s = 0; s < 14; s++) sc.addPoint(mix3(sw, ew, s / 13), mul3(COL_GOLD_WARM, 0.82), 2.0, order, 0);
+      cluster(ew, order + 0.03);
+    }
+    const topW = add3(base, applyBasis([0, height, 0], basis));
+    for (let s = 0; s < 18; s++) sc.addPoint(mix3(base, topW, s / 17), mul3(COL_GOLD_WARM, 0.85), 2.1, order, 0);
+    cluster(topW, order + 0.04);
+  }
+
+  // =========================================================================
+  // 5. Intricate 6-Pointed Crystalline Snowflakes
+  // =========================================================================
+  function addSnowflake(sc, c, radius = 0.45, order = 0.80, tz = 0, ty = 0) {
+    const cz = Math.cos(tz), sz = Math.sin(tz), cy = Math.cos(ty), sy = Math.sin(ty);
+    const xf = (x, y) => {
+      const x1 = x * cy, z1 = -x * sy;
+      return [c[0] + x1 * cz - y * sz, c[1] + x1 * sz + y * cz, c[2] + z1];
+    };
+    for (let k = 0; k < 6; k++) {
+      const ang = k * (Math.PI / 3);
+      const dx = Math.cos(ang), dy = Math.sin(ang);
+      for (let i = 0; i < 14; i++) {
+        const r = (i / 13) * radius;
+        sc.addPoint(xf(r * dx, r * dy), COL_SNOW_WHITE, mix(3.4, 2.4, i / 13), order, 3);
+      }
+      for (const [frac, blen] of [[0.30, 0.18], [0.56, 0.34], [0.79, 0.22]]) {
+        const bx = radius * frac * dx, by = radius * frac * dy;
+        for (const sgn of [-1, 1]) {
+          const ba = ang + sgn * 0.92;
+          for (let j = 0; j < 7; j++) {
+            const br = (j / 6) * radius * blen;
+            sc.addPoint(xf(bx + br * Math.cos(ba), by + br * Math.sin(ba)), COL_SNOW_WHITE, 2.55, order, 3);
+          }
+        }
+      }
+      const nAng = (k + 1) * (Math.PI / 3), hr = radius * 0.24;
+      for (let j = 0; j < 6; j++) {
+        const t = j / 5;
+        sc.addPoint(xf(mix(hr * dx, hr * Math.cos(nAng), t), mix(hr * dy, hr * Math.sin(nAng), t)), COL_SNOW_WHITE, 2.2, order, 3);
+      }
+    }
+    sc.addPoint(c, COL_GOLD_BRIGHT, 30 * radius, order, 1);
+    sc.addPoint(c, COL_PEARL_WHITE, 28 * radius, order + 0.01, 2);
+  }
+
+  // =========================================================================
+  // 6. Swirling Spiral -> Giant Heart Light Trail & Ambient Starbursts
+  // =========================================================================
+  function addSpiralHeartTrail(sc) {
+    const ctrl = [
+      [-0.55, -5.22,  0.55], [ 0.35, -4.80,  0.96], [ 1.32, -4.28,  0.76], [ 1.85, -3.65,  0.10],
+      [ 1.15, -3.02, -0.95], [-0.78, -3.28, -1.08], [-2.02, -3.22, -0.25], [-2.62, -2.42,  0.65],
+      [-1.92, -1.55,  1.26], [-0.18, -0.82,  1.50], [ 1.52, -0.68,  1.22], [ 2.68, -0.45,  0.62],
+      [ 3.08,  0.62, -0.02], [ 2.55,  1.96, -0.62], [ 2.95,  3.18, -0.32], [ 2.38,  4.46, -0.05],
+      [ 1.18,  4.86,  0.14], [ 0.12,  4.22, -0.18], [-0.95,  4.48,  0.12], [-2.18,  3.96,  0.26],
+      [-2.92,  2.88,  0.02], [-2.58,  1.95, -0.35]
+    ];
+    const curve = catmullRomChain(ctrl, 34);
+    const n = curve.length;
+    for (let i = 0; i < n; i++) {
+      const t = i / (n - 1);
+      const ord = 0.60 + 0.34 * t;
+      sc.addPoint(curve[i], COL_TRAIL_PEACH, 3.4, ord, 0, null, t);
+      if (i % 4 === 0) sc.addPoint(curve[i], COL_GOLD_WARM, 15.0, ord, 1, null, t);
+      if (i % 18 === 0) sc.addPoint(curve[i], COL_PEARL_WHITE, 5.6, ord, 0, null, t);
+      if ((i - 6) >= 0 && (i - 6) % 32 === 0) sc.addPoint(curve[i], COL_PEARL_WHITE, 21.5, ord + 0.01, 2, null, t);
+    }
+    for (let i = 0; i < 480; i++) {
+      const idx = Math.floor(rand() * n);
+      const t = idx / (n - 1);
+      const p = add3(curve[idx], [randNormal(0, 0.15), randNormal(0, 0.15), randNormal(0, 0.15)]);
+      sc.addPoint(p, mix3(COL_TRAIL_PEACH, COL_PEARL_WHITE, rand()), randRange(1.7, 3.8), 0.60 + 0.34 * t, 0, null, t);
+    }
+    const arcCtrl = [
+      [0.12, 4.22, -0.18], [-0.38, 3.52, -0.35], [-1.08, 3.92, 0.18], [-1.85, 4.28, 0.22], [-2.75, 3.60, 0.10]
+    ];
+    const arc = catmullRomChain(arcCtrl, 24);
+    for (let i = 0; i < arc.length; i++) {
+      const u = i / (arc.length - 1);
+      sc.addPoint(arc[i], COL_GOLD_WARM, 2.8, 0.78 + 0.14 * u, 0, null, mix(0.75, 1.0, u));
+    }
+
+    // Ambient floating diamond dust
+    for (let i = 0; i < 240; i++) {
+      const p = [randRange(-3.8, 3.8), randRange(-5.2, 5.2), randRange(-2.4, 2.4)];
+      const big = rand() < 0.12;
+      sc.addPoint(p, mix3(COL_GOLD_BRIGHT, COL_PEARL_WHITE, rand()), big ? randRange(9, 16) : randRange(1.6, 3.4), randRange(0.1, 0.9), big ? 2 : 0);
+    }
+  }
+
+  // =========================================================================
+  // Assemble Complete Bouquet
+  // =========================================================================
+  const sc = new SceneBuilder();
+  addBouquetWrap(sc);
+  addRibbonBow(sc);
+
+  // Burgundy & Champagne roses arranged in a lush dome
+  const roses = [
+    [[ 0.00,  0.52,  0.72], [ 0.00,  0.88,  0.48], 1.18, false, 24, false, 0.34],
+    [[-1.08,  0.22,  0.58], [-0.45,  0.72,  0.52], 1.04, true,  22, false, 0.38],
+    [[ 1.10,  0.24,  0.56], [ 0.45,  0.74,  0.50], 1.06, true,  22, false, 0.39],
+    [[-0.78,  1.26,  0.28], [-0.30,  0.90,  0.30], 1.00, false, 22, false, 0.42],
+    [[ 0.80,  1.28,  0.25], [ 0.32,  0.90,  0.28], 1.02, false, 22, false, 0.43],
+    [[ 0.00,  1.65,  0.02], [ 0.00,  0.96,  0.24], 1.10, true,  22, false, 0.46],
+    [[-1.72,  0.88,  0.14], [-0.62,  0.72,  0.28], 0.90, false, 20, false, 0.48],
+    [[ 1.72,  0.90,  0.14], [ 0.62,  0.72,  0.28], 0.90, false, 20, false, 0.49],
+    [[-0.45, -0.35,  0.88], [-0.18,  0.62,  0.76], 0.72, false, 16, true,  0.44],
+    [[ 0.52, -0.32,  0.86], [ 0.22,  0.64,  0.74], 0.74, true,  16, true,  0.45]
+  ];
+  for (const r of roses) addRose(sc, ...r);
+
+  // Golden filigree leaves
+  addGoldenLeaf(sc, [-1.45, 0.08, 0.22], [-0.82, 0.52, 0.22], 1.18, 0.42, 0.52);
+  addGoldenLeaf(sc, [ 1.45, 0.12, 0.22], [ 0.82, 0.52, 0.22], 1.18, 0.42, 0.53);
+  addGoldenLeaf(sc, [-1.95, 0.52, -0.05], [-0.88, 0.42, 0.05], 1.05, 0.36, 0.54);
+  addGoldenLeaf(sc, [ 1.95, 0.56, -0.05], [ 0.88, 0.42, 0.05], 1.05, 0.36, 0.55);
+  addGoldenLeaf(sc, [-0.52, 1.85, -0.18], [-0.42, 0.88, 0.10], 0.98, 0.34, 0.56);
+  addGoldenLeaf(sc, [ 0.54, 1.88, -0.18], [ 0.44, 0.88, 0.10], 0.98, 0.34, 0.56);
+
+  // Baby's breath sprigs
+  addBabysBreath(sc, [-1.18, 1.38, -0.12], [-0.45, 0.88, 0.10], 1.28, 0.52, 0.58);
+  addBabysBreath(sc, [ 1.18, 1.40, -0.12], [ 0.45, 0.88, 0.10], 1.28, 0.52, 0.59);
+  addBabysBreath(sc, [ 0.02, 1.78, -0.25], [ 0.02, 0.98, 0.05], 1.32, 0.55, 0.60);
+
+  // Crystalline snowflakes
+  addSnowflake(sc, [-2.18, 2.35, 0.20], 0.42, 0.78, 0.22, 0.18);
+  addSnowflake(sc, [ 2.25, 2.65, -0.15], 0.38, 0.82, -0.18, -0.20);
+  addSnowflake(sc, [ 0.08, 3.65, 0.12], 0.34, 0.86, 0.10, 0.12);
+  addSnowflake(sc, [-1.85, -1.65, 0.85], 0.26, 0.74, 0.30, -0.10);
+
+  addSpiralHeartTrail(sc);
+
+  const particleData = new Float32Array(sc.p);
+  const meshData = new Float32Array(sc.m);
+  const particleCount = sc.p.length / 11;
+  const meshCount = sc.m.length / 7;
+
+  // =========================================================================
+  // Shaders
+  // =========================================================================
+  function compile(type, src) {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+      console.error(gl.getShaderInfoLog(sh));
+    }
+    return sh;
+  }
+  function makeProgram(vs, fs) {
+    const p = gl.createProgram();
+    gl.attachShader(p, compile(gl.VERTEX_SHADER, vs));
+    gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+      console.error(gl.getProgramInfoLog(p));
+    }
+    return p;
+  }
+
+  // Velvet occlusion mesh shader
+  const meshProg = makeProgram(`
+    attribute vec3 aPos;
+    attribute vec3 aCol;
+    attribute float aOrder;
+    uniform mat4 uMVP;
+    uniform float uReveal;
+    varying vec3 vCol;
+    varying float vAlpha;
+    void main() {
+      float vis = smoothstep(aOrder - 0.04, aOrder + 0.04, uReveal);
+      vCol = aCol;
+      vAlpha = vis * 0.94;
+      gl_Position = uMVP * vec4(aPos, 1.0);
+    }
+  `, `
+    precision mediump float;
+    varying vec3 vCol;
+    varying float vAlpha;
+    void main() {
+      if (vAlpha < 0.02) discard;
+      gl_FragColor = vec4(vCol, vAlpha);
+    }
+  `);
+
+  // Sparkling particle + 4-point starburst shader
+  const ptProg = makeProgram(`
+    attribute vec3 aPos;
+    attribute vec3 aCol;
+    attribute float aSize;
+    attribute float aOrder;
+    attribute float aPhase;
+    attribute float aType;
+    attribute float aTrail;
+    uniform mat4 uMVP;
+    uniform float uReveal;
+    uniform float uTime;
+    uniform float uScale;
+    varying vec3 vCol;
+    varying float vAlpha;
+    varying float vType;
+    varying float vTwinkle;
+    void main() {
+      float vis = smoothstep(aOrder - 0.035, aOrder + 0.035, uReveal);
+      float tw = 0.72 + 0.28 * sin(uTime * 3.1 + aPhase);
+      float trailPulse = 1.0;
+      if (aTrail >= 0.0) {
+        float head = mod(uTime * 0.32, 1.25);
+        trailPulse = 0.75 + 0.95 * exp(-pow((aTrail - head) * 8.0, 2.0));
+      }
+      vec4 clip = uMVP * vec4(aPos, 1.0);
+      gl_Position = clip;
+      float dist = max(1.2, clip.w);
+      gl_PointSize = clamp(aSize * uScale * (5.2 / dist) * (aType == 2.0 ? tw : 1.0) * (aTrail >= 0.0 ? mix(0.85, 1.35, trailPulse - 0.75) : 1.0), 1.0, 64.0);
+      vCol = aCol * (aTrail >= 0.0 ? trailPulse : 1.0);
+      vAlpha = vis * (aType == 1.0 ? 0.26 * tw : (aType == 2.0 ? 0.95 * tw : 0.95));
+      vType = aType;
+      vTwinkle = tw;
+    }
+  `, `
+    precision mediump float;
+    varying vec3 vCol;
+    varying float vAlpha;
+    varying float vType;
+    varying float vTwinkle;
+    void main() {
+      if (vAlpha < 0.015) discard;
+      vec2 uv = gl_PointCoord * 2.0 - 1.0;
+      float d = length(uv);
+      if (d > 1.0) discard;
+
+      float mask = 0.0;
+      if (vType > 1.5 && vType < 2.5) {
+        // 4-point starburst glint
+        float core = exp(-d * d * 10.0);
+        float rx = exp(-abs(uv.y) * 14.0) * exp(-abs(uv.x) * 2.2);
+        float ry = exp(-abs(uv.x) * 14.0) * exp(-abs(uv.y) * 2.2);
+        mask = clamp(core + 0.95 * (rx + ry), 0.0, 1.0);
+      } else if (vType > 0.5 && vType < 1.5) {
+        // Soft radial bloom
+        mask = pow(1.0 - d, 2.2);
+      } else {
+        // Crisp jewel bead
+        mask = smoothstep(1.0, 0.25, d) * (0.65 + 0.35 * exp(-d * d * 6.0));
+      }
+      gl_FragColor = vec4(vCol * mask, vAlpha * mask);
+    }
+  `);
+
+  // Buffers
+  const meshBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, meshBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, meshData, gl.STATIC_DRAW);
+
+  const ptBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, ptBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, particleData, gl.STATIC_DRAW);
+
+  // Camera & Interaction
+  let yaw = 0.0, pitch = 0.08, camDist = 13.5;
+  let dragging = false, lastX = 0, lastY = 0, pinchDist = 0;
+  let startTime = performance.now();
+
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.floor(window.innerWidth * dpr);
+    canvas.height = Math.floor(window.innerHeight * dpr);
+    gl.viewport(0, 0, canvas.width, canvas.height);
+  }
+  window.addEventListener("resize", resize);
+  resize();
+
+  canvas.addEventListener("pointerdown", e => {
+    dragging = true; lastX = e.clientX; lastY = e.clientY;
+    canvas.setPointerCapture(e.pointerId);
+  });
+  canvas.addEventListener("pointermove", e => {
+    if (!dragging) return;
+    yaw += (e.clientX - lastX) * 0.008;
+    pitch = clamp(pitch + (e.clientY - lastY) * 0.006, -0.85, 0.85);
+    lastX = e.clientX; lastY = e.clientY;
+  });
+  canvas.addEventListener("pointerup", () => dragging = false);
+  canvas.addEventListener("pointercancel", () => dragging = false);
+  canvas.addEventListener("wheel", e => {
+    camDist = clamp(camDist + e.deltaY * 0.01, 6.5, 22.0);
+  }, { passive: true });
+  canvas.addEventListener("touchmove", e => {
+    if (e.touches.length === 2) {
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      const d = Math.hypot(dx, dy);
+      if (pinchDist > 0) camDist = clamp(camDist - (d - pinchDist) * 0.03, 6.5, 22.0);
+      pinchDist = d;
+    }
+  }, { passive: true });
+  canvas.addEventListener("touchend", () => pinchDist = 0);
+
+  document.getElementById("replayBtn").addEventListener("click", () => {
+    startTime = performance.now();
+  });
+
+  // Render Loop
+  function bindAttr(prog, name, size, stride, offset) {
+    const loc = gl.getAttribLocation(prog, name);
+    if (loc >= 0) {
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, size, gl.FLOAT, false, stride * 4, offset * 4);
+    }
+  }
+
+  function frame(now) {
+    const t = (now - startTime) * 0.001;
+    const reveal = clamp(t / REVEAL_DURATION_SEC, 0.0, 1.0);
+    const autoYaw = dragging ? 0 : Math.sin(t * 0.28) * 0.28;
+
+    gl.clearColor(0.025, 0.004, 0.012, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+    const aspect = canvas.width / Math.max(1, canvas.height);
+    const proj = mat4Perspective(42, aspect, 0.5, 60.0);
+    const view = mat4LookAt([0, -0.35, camDist], [0, -0.25, 0]);
+    const model = mat4Mul(mat4RotX(pitch), mat4RotY(yaw + autoYaw));
+    const mvp = mat4Mul(proj, mat4Mul(view, model));
+    const dprScale = Math.min(window.devicePixelRatio || 1, 2) * (Math.min(window.innerWidth, window.innerHeight) / 480);
+
+    // 1. Velvet occlusion mesh
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthMask(true);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.useProgram(meshProg);
+    gl.bindBuffer(gl.ARRAY_BUFFER, meshBuf);
+    bindAttr(meshProg, "aPos", 3, 7, 0);
+    bindAttr(meshProg, "aCol", 3, 7, 3);
+    bindAttr(meshProg, "aOrder", 1, 7, 6);
+    gl.uniformMatrix4fv(gl.getUniformLocation(meshProg, "uMVP"), false, mvp);
+    gl.uniform1f(gl.getUniformLocation(meshProg, "uReveal"), reveal);
+    gl.drawArrays(gl.TRIANGLES, 0, meshCount);
+
+    // 2. Sparkling jewel particles + starbursts (additive)
+    gl.depthMask(false);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+    gl.useProgram(ptProg);
+    gl.bindBuffer(gl.ARRAY_BUFFER, ptBuf);
+    bindAttr(ptProg, "aPos", 3, 11, 0);
+    bindAttr(ptProg, "aCol", 3, 11, 3);
+    bindAttr(ptProg, "aSize", 1, 11, 6);
+    bindAttr(ptProg, "aOrder", 1, 11, 7);
+    bindAttr(ptProg, "aPhase", 1, 11, 8);
+    bindAttr(ptProg, "aType", 1, 11, 9);
+    bindAttr(ptProg, "aTrail", 1, 11, 10);
+    gl.uniformMatrix4fv(gl.getUniformLocation(ptProg, "uMVP"), false, mvp);
+    gl.uniform1f(gl.getUniformLocation(ptProg, "uReveal"), reveal);
+    gl.uniform1f(gl.getUniformLocation(ptProg, "uTime"), t);
+    gl.uniform1f(gl.getUniformLocation(ptProg, "uScale"), dprScale);
+    gl.drawArrays(gl.POINTS, 0, particleCount);
+
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
